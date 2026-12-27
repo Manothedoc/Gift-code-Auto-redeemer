@@ -1,404 +1,398 @@
-import asyncio
-import hashlib
-import json
 import os
-import re
-import time
-import aiohttp
+import json
+import asyncio
 import discord
 from discord import app_commands
-from discord.ext import tasks
+from discord.ext import commands
+from deep_translator import GoogleTranslator
+from langdetect import detect, DetectorFactory
 from dotenv import load_dotenv
 
+# Ensure consistent language detection results
+DetectorFactory.seed = 0
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-SALT = os.getenv("KINGSHOT_SALT", "mN4!pQs6JrYwV9")
-DEFAULT_KINGDOM_ID = os.getenv("DEFAULT_KINGDOM_ID", "2657")
-API_URL = "https://kingshot-giftcode.centurygame.com/api/gift_code"
-DATA_FILE = "data.json"
+DATA_FILE = "settings.json"
+UNLOCK_ROLE_NAME = "All Players"
 
-# Public sources to auto-search for new Kingshot codes
-CODE_SOURCES = [
-    "https://www.reddit.com/r/KingShot/new.json?limit=15",
-    "https://kingshot.net/api/gift-codes",
+# Supported languages: (Display Label with Flag, unique option value)
+# Discord allows max 25 options in a single Select dropdown, and every value must be unique.
+LANGUAGES = [
+    ("🇺🇸 English", "en"),
+    ("🇪🇸 Spanish", "es"),
+    ("🇫🇷 French", "fr"),
+    ("🇩🇪 German", "de"),
+    ("🇧🇷 Portuguese (Brazil)", "pt-BR"),
+    ("🇵🇹 Portuguese (Portugal)", "pt-PT"),
+    ("🇮🇹 Italian", "it"),
+    ("🇷🇺 Russian", "ru"),
+    ("🇯🇵 Japanese", "ja"),
+    ("🇰🇷 Korean", "ko"),
+    ("🇨🇳 Chinese (Simplified)", "zh-CN"),
+    ("🇹🇼 Chinese (Traditional)", "zh-TW"),
+    ("🇸🇦 Arabic", "ar"),
+    ("🇮🇳 Hindi", "hi"),
+    ("🇹🇷 Turkish", "tr"),
+    ("🇳🇱 Dutch", "nl"),
+    ("🇵🇱 Polish", "pl"),
+    ("🇻🇳 Vietnamese", "vi"),
+    ("🇹🇭 Thai", "th"),
+    ("🇮🇩 Indonesian", "id"),
+    ("🇵🇭 Filipino (Tagalog)", "tl"),
 ]
 
+LANG_NAME_MAP = {code: label for label, code in LANGUAGES}
+FLAG_TO_LANG = {label.split(" ", 1)[0]: code for label, code in LANGUAGES}
 
-# --- Storage Helpers ---
-def load_data() -> dict:
+# Map unique UI values to Google Translate API codes
+def normalize_gt_code(code: str) -> str:
+    if code in ("pt-BR", "pt-PT"):
+        return "pt"
+    return code
+
+# --- Data Persistence ---
+def load_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            # Ensure new keys exist if upgrading from an older data.json
-            data.setdefault("players", {})
-            data.setdefault("redeemed_codes", [])
-            data.setdefault("report_channel_id", None)
-            data.setdefault("register_channel_id", None)
-            return data
-    return {
-        "players": {},
-        "redeemed_codes": [],
-        "report_channel_id": None,
-        "register_channel_id": None,
-    }
+            return json.load(f)
+    return {"channels": {}, "users": {}, "welcome_channel": {}}
 
-
-def save_data(data: dict) -> None:
+def save_data(data):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
+db = load_data()
 
-# --- Kingshot API Helper ---
-def sign_payload(cdk: str, fid: str, kid: str, timestamp: int) -> str:
-    raw = f"cdk={cdk}&fid={fid}&kid={kid}&time={timestamp}{SALT}"
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
-
-
-async def redeem_for_player(session: aiohttp.ClientSession, fid: str, kid: str, code: str) -> tuple[str, str]:
-    timestamp = int(time.time())  # Unix seconds
-    cdk = code.strip()
-    payload = {
-        "fid": str(fid),
-        "kid": str(kid),
-        "cdk": cdk,
-        "time": timestamp,
-        "sign": sign_payload(cdk, str(fid), str(kid), timestamp),
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "Origin": "https://ks-giftcode.centurygame.com",
-        "Referer": "https://ks-giftcode.centurygame.com/",
-    }
-
+# --- Shared Role Assignment Helper ---
+async def assign_unlock_role(interaction: discord.Interaction, reason: str) -> str:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return ""
+    role = discord.utils.get(interaction.guild.roles, name=UNLOCK_ROLE_NAME)
+    if not role:
+        return ""
+    if role in interaction.user.roles:
+        return f"\n✅ You already have the **{role.name}** role."
     try:
-        async with session.post(API_URL, json=payload, headers=headers, timeout=15) as resp:
-            result = await resp.json()
-            msg = result.get("msg", "UNKNOWN")
-            err_code = result.get("err_code")
+        await interaction.user.add_roles(role, reason=reason)
+        return f"\n🔓 You have been given the **{role.name}** role and can now access the server!"
+    except discord.Forbidden:
+        return f"\n⚠️ I couldn't assign the **{role.name}** role (check my role position and Manage Roles permission)."
 
-            if err_code == 20000 or msg == "SUCCESS":
-                return "success", "Redeemed"
-            if msg == "RECEIVED":
-                return "already", "Already claimed"
-            if msg in ("CDK NOT FOUND", "TIME ERROR", "USED"):
-                return "fatal", msg
-            if err_code == 40020 or msg == "USER INFO ERROR":
-                return "error", f"Wrong Kingdom ID ({kid})"
-            if err_code == 40019 or msg == "TOO FREQUENT":
-                return "retry", "Rate limited"
-            return "error", f"{msg} ({err_code})"
-    except Exception as e:
-        return "error", f"Network error: {e}"
-
-
-# --- Auto-Search Helper ---
-async def fetch_potential_codes(session: aiohttp.ClientSession) -> set[str]:
-    found = set()
-    headers = {"User-Agent": "KingshotAutoBot/1.0"}
-
-    # 1. Check Reddit r/KingShot recent posts for gift code patterns
-    try:
-        async with session.get(CODE_SOURCES[0], headers=headers, timeout=15) as resp:
-            if resp.status == 200:
-                posts = (await resp.json()).get("data", {}).get("children", [])
-                for post in posts:
-                    pdata = post.get("data", {})
-                    text = f"{pdata.get('title', '')} {pdata.get('selftext', '')}"
-                    if any(k in text.lower() for k in ("gift code", "giftcode", "redeem", "new code")):
-                        for match in re.findall(r"\b[A-Z0-9]{6,16}\b", text):
-                            if not match.isdigit() and match not in {"KINGSHOT", "GIFTCODE", "REDEEM"}:
-                                found.add(match)
-    except Exception:
-        pass
-
-    # 2. Check Kingshot community JSON endpoint if reachable
-    try:
-        async with session.get(CODE_SOURCES[1], headers=headers, timeout=15) as resp:
-            if resp.status == 200:
-                body = await resp.json()
-                items = body if isinstance(body, list) else body.get("codes", [])
-                for item in items:
-                    code_val = item if isinstance(item, str) else item.get("code", "")
-                    if code_val and isinstance(code_val, str):
-                        found.add(code_val.strip().upper())
-    except Exception:
-        pass
-
-    return found
-
-
-async def run_redemption_for_all(code: str) -> tuple[dict, str | None]:
-    data = load_data()
-    players = data.get("players", {})
-    results = {"success": [], "already": [], "error": []}
-    fatal_reason = None
-
-    async with aiohttp.ClientSession() as session:
-        for p in players.values():
-            status, detail = await redeem_for_player(session, p["fid"], p["kid"], code)
-            label = f"{p['name']} (`{p['fid']}`)"
-            if status == "fatal":
-                fatal_reason = detail
-                break
-            elif status == "success":
-                results["success"].append(label)
-            elif status == "already":
-                results["already"].append(label)
-            else:
-                results["error"].append(f"{label} ({detail})")
-            await asyncio.sleep(2.0)
-
-    return results, fatal_reason
-
-
-def build_summary_embed(code: str, results: dict) -> discord.Embed:
-    embed = discord.Embed(
-        title=f"Redemption Summary: `{code}`",
-        color=discord.Color.green() if not results["error"] else discord.Color.orange(),
-    )
-    embed.add_field(
-        name=f"Redeemed ({len(results['success'])})",
-        value=", ".join(results["success"]) if results["success"] else "None",
-        inline=False,
-    )
-    embed.add_field(
-        name=f"Already Claimed ({len(results['already'])})",
-        value=", ".join(results["already"]) if results["already"] else "None",
-        inline=False,
-    )
-    if results["error"]:
-        embed.add_field(
-            name=f"Issues ({len(results['error'])})",
-            value="\n".join(results["error"])[:1024],
-            inline=False,
-        )
-    return embed
-
-
-# --- Discord Bot ---
-class KingshotBot(discord.Client):
+# --- One-Click Language Dropdown Menu (Persistent) ---
+class LanguageSelect(discord.ui.Select):
     def __init__(self):
-        intents = discord.Intents.default()
-        intents.message_content = True  # Required to read posted IDs in chat
-        super().__init__(intents=intents)
-        self.tree = app_commands.CommandTree(self)
+        options = [
+            discord.SelectOption(
+                label=label.split(" ", 1)[1],  # Full language name
+                emoji=label.split(" ", 1)[0],  # Flag emoji
+                value=code,
+            )
+            for label, code in LANGUAGES
+        ]
+        super().__init__(
+            placeholder="🌍 Click here to choose your preferred language...",
+            min_values=1,
+            max_values=1,
+            options=options[:25],
+            custom_id="persistent_lang_select",
+        )
 
-    async def setup_hook(self):
-        await self.tree.sync()
-        auto_check_codes.start()
+    async def callback(self, interaction: discord.Interaction):
+        selected_code = self.values[0]
+        user_id = str(interaction.user.id)
+        db["users"][user_id] = selected_code
+        save_data(db)
 
+        lang_label = LANG_NAME_MAP.get(selected_code, selected_code)
+        role_note = await assign_unlock_role(interaction, "Selected preferred language via dropdown")
 
-bot = KingshotBot()
+        await interaction.response.send_message(
+            f"✅ Your preferred language has been set to **{lang_label}**!{role_note}",
+            ephemeral=True,
+        )
 
+class LanguageView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)  # Never expires
+        self.add_item(LanguageSelect())
 
+# --- Bot Setup ---
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True  # Required for on_member_join
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+webhook_cache = {}
+
+async def get_webhook(channel: discord.TextChannel) -> discord.Webhook:
+    if channel.id in webhook_cache:
+        return webhook_cache[channel.id]
+    webhooks = await channel.webhooks()
+    for wh in webhooks:
+        if wh.name == "AutoTranslatorBot":
+            webhook_cache[channel.id] = wh
+            return wh
+    wh = await channel.create_webhook(name="AutoTranslatorBot")
+    webhook_cache[channel.id] = wh
+    return wh
+
+def translate_text(text: str, target_lang: str):
+    gt_target = normalize_gt_code(target_lang)
+    try:
+        detected = detect(text)
+    except Exception:
+        return None, None
+
+    # Map Chinese detection variants to GoogleTranslator codes
+    if detected == "zh-cn":
+        detected = "zh-CN"
+    elif detected == "zh-tw":
+        detected = "zh-TW"
+
+    if detected == gt_target or detected.startswith(gt_target):
+        return None, detected
+
+    try:
+        translated = GoogleTranslator(source="auto", target=gt_target).translate(text)
+        return translated, detected
+    except Exception as e:
+        print(f"Translation error: {e}")
+        return None, detected
+
+# --- Events ---
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} — Auto-redeem & Chat ID listener active (Default Kingdom: {DEFAULT_KINGDOM_ID})")
+    bot.add_view(LanguageView())  # Keeps existing dropdowns working after restarts
+    await bot.tree.sync()
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    print("Slash commands, context menus, and persistent views synced.")
 
+@bot.event
+async def on_member_join(member: discord.Member):
+    guild_id = str(member.guild.id)
+    welcome_ch_id = db["welcome_channel"].get(guild_id)
+
+    prompt_text = (
+        f"Welcome to **{member.guild.name}**, {member.mention}! 🎉\n"
+        f"Tap the menu below to pick your preferred language and unlock the server:"
+    )
+
+    view = LanguageView()
+
+    if welcome_ch_id:
+        channel = member.guild.get_channel(int(welcome_ch_id))
+        if channel:
+            try:
+                await channel.send(prompt_text, view=view)
+                return
+            except discord.Forbidden:
+                pass
+
+    # Fallback: DM the new member
+    try:
+        await member.send(prompt_text, view=view)
+    except discord.Forbidden:
+        pass
 
 @bot.event
 async def on_message(message: discord.Message):
-    # Ignore bot messages (including our own)
-    if message.author.bot:
+    if message.author.bot or not message.guild or not message.content:
         return
 
-    data = load_data()
-    reg_channel_id = data.get("register_channel_id")
+    ch_id = str(message.channel.id)
+    target_lang = db["channels"].get(ch_id)
 
-    # Only auto-register in the designated registration channel
-    if not reg_channel_id or message.channel.id != reg_channel_id:
-        return
+    if target_lang:
+        translated, detected = await asyncio.to_thread(translate_text, message.content, target_lang)
 
-    content = message.content.strip()
-    if not content:
-        return
+        if translated and translated.strip().lower() != message.content.strip().lower():
+            lang_label = LANG_NAME_MAP.get(target_lang, target_lang)
+            footer = f"\n-# 🌐 Translated from `{detected}` → {lang_label}"
+            max_len = 2000 - len(footer)
+            final_text = translated[:max_len] + footer
 
-    # Split by comma and ignore empty trailing segments
-    raw_items = [item.strip() for item in content.split(",") if item.strip()]
-    if not raw_items:
-        return
-
-    reply_lines = []
-    updated = False
-
-    for raw_id in raw_items:
-        if not raw_id.isdigit():
-            reply_lines.append(f"❌ `{raw_id}` — must be numbers only")
-            continue
-
-        if raw_id in data["players"]:
-            reply_lines.append(f"✅ `{raw_id}` — already registered (Kingdom {data['players'][raw_id]['kid']})")
-            continue
-
-        # Save player keyed by FID so one user can register multiple IDs
-        data["players"][raw_id] = {
-            "name": message.author.display_name,
-            "fid": raw_id,
-            "kid": DEFAULT_KINGDOM_ID,
-            "discord_id": str(message.author.id),
-        }
-        updated = True
-        reply_lines.append(f"✅ `{raw_id}` — registered (Kingdom {DEFAULT_KINGDOM_ID})")
-
-    if updated:
-        save_data(data)
-
-    if reply_lines:
-        await message.reply("\n".join(reply_lines), mention_author=False)
-
-
-@tasks.loop(hours=6)
-async def auto_check_codes():
-    await bot.wait_until_ready()
-    data = load_data()
-    if not data.get("players"):
-        return
-
-    async with aiohttp.ClientSession() as session:
-        candidates = await fetch_potential_codes(session)
-
-    already_seen = set(data.get("redeemed_codes", []))
-    new_codes = [c for c in candidates if c not in already_seen]
-
-    channel_id = data.get("report_channel_id")
-    channel = bot.get_channel(channel_id) if channel_id else None
-
-    for code in new_codes:
-        results, fatal = await run_redemption_for_all(code)
-        data["redeemed_codes"].append(code)
-        save_data(data)
-
-        if fatal is None and (results["success"] or results["already"]):
-            if channel:
-                await channel.send(
-                    content=f"Found and auto-redeemed a new code: `{code}`",
-                    embed=build_summary_embed(code, results),
+            try:
+                wh = await get_webhook(message.channel)
+                safe_name = message.author.display_name[:80]
+                await wh.send(
+                    content=final_text,
+                    username=safe_name,
+                    avatar_url=message.author.display_avatar.url,
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
+            except Exception as e:
+                print(f"Webhook error: {e}")
 
+    await bot.process_commands(message)
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if not payload.guild_id or payload.member is None or payload.member.bot:
+        return
+
+    emoji = str(payload.emoji)
+    target_code = FLAG_TO_LANG.get(emoji)
+    if not target_code:
+        return
+
+    channel = bot.get_channel(payload.channel_id)
+    if not channel:
+        return
+
+    try:
+        message = await channel.fetch_message(payload.message_id)
+    except (discord.NotFound, discord.Forbidden):
+        return
+
+    if not message.content:
+        return
+
+    translated, detected = await asyncio.to_thread(translate_text, message.content, target_code)
+    if not translated:
+        return
+
+    target_name = LANG_NAME_MAP.get(target_code, target_code)
+    embed = discord.Embed(
+        description=translated,
+        color=discord.Color.blurple(),
+    )
+    embed.set_author(
+        name=message.author.display_name,
+        icon_url=message.author.display_avatar.url,
+    )
+    embed.add_field(
+        name="Original Message",
+        value=f"[Jump to message]({message.jump_url})",
+        inline=False,
+    )
+    embed.set_footer(text=f"Translated from {detected} → {target_name}")
+
+    try:
+        await payload.member.send(embed=embed)
+    except discord.Forbidden:
+        pass
+
+# --- Context Menu (Right-Click / Long-Press → Apps → Translate Message) ---
+@bot.tree.context_menu(name="Translate Message")
+async def translate_context_menu(interaction: discord.Interaction, message: discord.Message):
+    if not message.content:
+        await interaction.response.send_message(
+            "That message has no text to translate.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    user_id = str(interaction.user.id)
+    target_code = db["users"].get(user_id, "en")
+    target_name = LANG_NAME_MAP.get(target_code, target_code)
+
+    translated, detected = await asyncio.to_thread(translate_text, message.content, target_code)
+
+    if not translated:
+        await interaction.followup.send(
+            f"This message is already in **{target_name}** (or its language couldn't be detected).",
+            ephemeral=True,
+        )
+        return
+
+    embed = discord.Embed(
+        description=translated,
+        color=discord.Color.blurple(),
+    )
+    embed.set_author(
+        name=message.author.display_name,
+        icon_url=message.author.display_avatar.url,
+    )
+    embed.set_footer(text=f"Translated from {detected} → {target_name}")
+
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 # --- Slash Commands ---
-@bot.tree.command(name="setregchannel", description="Set this channel for automatic Player ID registration from chat")
-@app_commands.checks.has_permissions(manage_channels=True)
-async def set_reg_channel(interaction: discord.Interaction):
-    data = load_data()
-    data["register_channel_id"] = interaction.channel_id
-    save_data(data)
+LANG_CHOICES = [
+    app_commands.Choice(name=label, value=code) for label, code in LANGUAGES
+]
+
+@bot.tree.command(name="langpanel", description="Post a permanent clickable language picker menu")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def langpanel(interaction: discord.Interaction):
     await interaction.response.send_message(
-        f"Players can now post their ID (or comma-separated IDs) in {interaction.channel.mention} to auto-register for Kingdom `{DEFAULT_KINGDOM_ID}`!"
+        "🌍 **Select your preferred language below:**\n"
+        "*(Choosing a language unlocks the server — only you will see the confirmation message.)*",
+        view=LanguageView(),
     )
 
+@bot.tree.command(name="setlang", description="Choose your preferred language")
+@app_commands.describe(language="Pick your preferred language from the list")
+@app_commands.choices(language=LANG_CHOICES)
+async def setlang(interaction: discord.Interaction, language: app_commands.Choice[str]):
+    user_id = str(interaction.user.id)
+    db["users"][user_id] = language.value
+    save_data(db)
 
-@bot.tree.command(name="setchannel", description="Set this channel to receive auto-redeem reports")
+    role_note = await assign_unlock_role(interaction, "Selected preferred language via /setlang")
+
+    await interaction.response.send_message(
+        f"✅ Your preferred language has been set to **{language.name}**!{role_note}",
+        ephemeral=True,
+    )
+
+@bot.tree.command(name="autotranslate", description="Auto-translate this channel to a target language")
+@app_commands.describe(language="Target language for this channel")
+@app_commands.choices(language=LANG_CHOICES)
 @app_commands.checks.has_permissions(manage_channels=True)
-async def set_channel(interaction: discord.Interaction):
-    data = load_data()
-    data["report_channel_id"] = interaction.channel_id
-    save_data(data)
-    await interaction.response.send_message(f"Auto-redeem reports will now be posted in {interaction.channel.mention}.")
-
-
-@bot.tree.command(name="register", description=f"Register one or more comma-separated Kingshot IDs (Kingdom {DEFAULT_KINGDOM_ID})")
-@app_commands.describe(
-    player_ids="One or more numeric Player IDs separated by commas",
-    kingdom_id=f"Your Kingdom number (defaults to {DEFAULT_KINGDOM_ID})",
-)
-async def register(
-    interaction: discord.Interaction,
-    player_ids: str,
-    kingdom_id: str = DEFAULT_KINGDOM_ID,
-):
-    kid = kingdom_id.strip()
-    if not kid.isdigit():
-        await interaction.response.send_message("❌ Kingdom ID must be numbers only.", ephemeral=True)
-        return
-
-    raw_items = [item.strip() for item in player_ids.split(",") if item.strip()]
-    if not raw_items:
-        await interaction.response.send_message("❌ Please provide at least one Player ID.", ephemeral=True)
-        return
-
-    data = load_data()
-    reply_lines = []
-    updated = False
-
-    for fid in raw_items:
-        if not fid.isdigit():
-            reply_lines.append(f"❌ `{fid}` — must be numbers only")
-            continue
-
-        if fid in data["players"]:
-            reply_lines.append(f"✅ `{fid}` — already registered (Kingdom {data['players'][fid]['kid']})")
-            continue
-
-        data["players"][fid] = {
-            "name": interaction.user.display_name,
-            "fid": fid,
-            "kid": kid,
-            "discord_id": str(interaction.user.id),
-        }
-        updated = True
-        reply_lines.append(f"✅ `{fid}` — registered (Kingdom {kid})")
-
-    if updated:
-        save_data(data)
-
-    await interaction.response.send_message("\n".join(reply_lines), ephemeral=True)
-
-
-@bot.tree.command(name="unregister", description="Remove a Kingshot Player ID from auto-redeem")
-@app_commands.describe(player_id="The Player ID (FID) to remove")
-async def unregister(interaction: discord.Interaction, player_id: str):
-    fid = player_id.strip()
-    data = load_data()
-    if fid not in data["players"]:
-        await interaction.response.send_message(f"❌ `{fid}` is not registered.", ephemeral=True)
-        return
-
-    del data["players"][fid]
-    save_data(data)
-    await interaction.response.send_message(f"✅ Removed `{fid}` from auto-redeem.", ephemeral=True)
-
-
-@bot.tree.command(name="players", description="List all registered Kingshot players")
-async def list_players(interaction: discord.Interaction):
-    players = load_data().get("players", {})
-    if not players:
-        await interaction.response.send_message("No players registered yet. Post your ID in the registration channel or use `/register`!")
-        return
-    lines = [f"• **{p['name']}** — ID: `{p['fid']}` | K: `{p['kid']}`" for p in players.values()]
-    embed = discord.Embed(
-        title=f"Registered Players ({len(players)})",
-        description="\n".join(lines[:40]),
-        color=discord.Color.blue(),
+async def autotranslate(interaction: discord.Interaction, language: app_commands.Choice[str]):
+    ch_id = str(interaction.channel_id)
+    db["channels"][ch_id] = language.value
+    save_data(db)
+    await interaction.response.send_message(
+        f"🌐 Auto-translation enabled in {interaction.channel.mention} → **{language.name}**."
     )
-    await interaction.response.send_message(embed=embed)
 
+@bot.tree.command(name="stoptranslate", description="Disable auto-translation in this channel")
+@app_commands.checks.has_permissions(manage_channels=True)
+async def stoptranslate(interaction: discord.Interaction):
+    ch_id = str(interaction.channel_id)
+    if ch_id in db["channels"]:
+        del db["channels"][ch_id]
+        save_data(db)
+        await interaction.response.send_message(
+            f"🛑 Auto-translation disabled in {interaction.channel.mention}."
+        )
+    else:
+        await interaction.response.send_message(
+            "Auto-translation is not currently active in this channel.", ephemeral=True
+        )
 
-@bot.tree.command(name="redeem", description="Manually redeem a Kingshot gift code for everyone")
-@app_commands.describe(code="The gift code to redeem")
-async def redeem(interaction: discord.Interaction, code: str):
-    data = load_data()
-    if not data.get("players"):
-        await interaction.response.send_message("No players registered yet!", ephemeral=True)
-        return
+@bot.tree.command(name="setwelcome", description="Set the channel where new members get the welcome language menu")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def setwelcome(interaction: discord.Interaction, channel: discord.TextChannel):
+    guild_id = str(interaction.guild_id)
+    db["welcome_channel"][guild_id] = str(channel.id)
+    save_data(db)
+    await interaction.response.send_message(
+        f"👋 New member language menus will now be sent in {channel.mention}."
+    )
 
-    await interaction.response.defer(thinking=True)
-    clean_code = code.strip().upper()
-    results, fatal = await run_redemption_for_all(clean_code)
+@bot.tree.command(name="tr", description="Quickly translate any text on demand")
+@app_commands.describe(text="Text to translate", language="Target language (defaults to your saved language)")
+@app_commands.choices(language=LANG_CHOICES)
+async def tr(
+    interaction: discord.Interaction,
+    text: str,
+    language: app_commands.Choice[str] = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    target_code = language.value if language else db["users"].get(str(interaction.user.id), "en")
+    target_name = LANG_NAME_MAP.get(target_code, target_code)
 
-    if fatal:
-        await interaction.followup.send(f"Stopped redeeming `{clean_code}`: **{fatal}**")
-        return
-
-    if clean_code not in data["redeemed_codes"]:
-        data["redeemed_codes"].append(clean_code)
-        save_data(data)
-
-    await interaction.followup.send(embed=build_summary_embed(clean_code, results))
-
+    translated, detected = await asyncio.to_thread(translate_text, text, target_code)
+    if not translated:
+        await interaction.followup.send(f"Already in **{target_name}** (or could not detect language).")
+    else:
+        await interaction.followup.send(f"**[{detected} → {target_name}]**\n{translated}")
 
 if __name__ == "__main__":
     if not TOKEN:
-        raise ValueError("Missing DISCORD_TOKEN environment variable!")
+        raise ValueError("DISCORD_TOKEN environment variable is missing!")
     bot.run(TOKEN)

@@ -6,6 +6,7 @@ import re
 import time
 import aiohttp
 import discord
+from bs4 import BeautifulSoup
 from discord import app_commands
 from discord.ext import tasks
 from dotenv import load_dotenv
@@ -14,39 +15,88 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 SALT = os.getenv("KINGSHOT_SALT", "mN4!pQs6JrYwV9")
+ANNOUNCE_CHANNEL_ID = int(os.getenv("ANNOUNCE_CHANNEL_ID", "0"))
+CHECK_INTERVAL_MINUTES = int(os.getenv("CHECK_INTERVAL_MINUTES", "60"))
 DEFAULT_KINGDOM_ID = os.getenv("DEFAULT_KINGDOM_ID", "2657")
-API_URL = "https://kingshot-giftcode.centurygame.com/api/gift_code"
-DATA_FILE = "data.json"
 
-# Public sources to auto-search for new Kingshot codes
-CODE_SOURCES = [
-    "https://www.reddit.com/r/KingShot/new.json?limit=15",
-    "https://kingshot.net/api/gift-codes",
-]
+API_URL = "https://kingshot-giftcode.centurygame.com/api/gift_code"
+CODE_SOURCE_URL = "https://kingshotwiki.com/giftcodes-2/"
+
+PLAYERS_FILE = "players.json"
+SEEN_CODES_FILE = "seen_codes.json"
+ACTIVE_CODES_FILE = "active_codes.json"
 
 
 # --- Storage Helpers ---
-def load_data() -> dict:
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            # Ensure new keys exist if upgrading from an older data.json
-            data.setdefault("players", {})
-            data.setdefault("redeemed_codes", [])
-            data.setdefault("report_channel_id", None)
-            data.setdefault("register_channel_id", None)
-            return data
-    return {
-        "players": {},
-        "redeemed_codes": [],
-        "report_channel_id": None,
-        "register_channel_id": None,
-    }
+def load_json(path: str, default):
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return default
 
 
-def save_data(data: dict) -> None:
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+def save_json(path: str, data) -> None:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+
+
+def add_to_active_codes(code: str) -> bool:
+    code = code.strip()
+    active_codes: list[str] = load_json(ACTIVE_CODES_FILE, [])
+    if code not in active_codes:
+        active_codes.append(code)
+        save_json(ACTIVE_CODES_FILE, active_codes)
+        return True
+    return False
+
+
+def remove_from_active_codes(code: str) -> bool:
+    code = code.strip()
+    active_codes: list[str] = load_json(ACTIVE_CODES_FILE, [])
+    if code in active_codes:
+        active_codes.remove(code)
+        save_json(ACTIVE_CODES_FILE, active_codes)
+        return True
+    return False
+
+
+# --- Code Scraper Helper ---
+async def fetch_active_codes(session: aiohttp.ClientSession) -> list[str]:
+    """Fetches active Kingshot gift codes from kingshotwiki.com."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    try:
+        async with session.get(CODE_SOURCE_URL, headers=headers, timeout=15) as resp:
+            if resp.status != 200:
+                print(f"[Scraper] HTTP {resp.status} from {CODE_SOURCE_URL}")
+                return []
+            html = await resp.text()
+    except Exception as e:
+        print(f"[Scraper] Failed to fetch codes: {e}")
+        return []
+
+    soup = BeautifulSoup(html, "html.parser")
+    text = soup.get_text("\n")
+
+    active_section = text
+    start_match = re.search(r"Active Codes\s*:?", text, re.IGNORECASE)
+    if start_match:
+        active_section = text[start_match.end():]
+    end_match = re.search(r"(How to Redeem|Expired Codes)", active_section, re.IGNORECASE)
+    if end_match:
+        active_section = active_section[:end_match.start()]
+
+    raw_matches = re.findall(r"\b[A-Z0-9]{5,20}\b", active_section)
+    ignore = {"COPY", "ACTIVE", "CODES", "REDEEM", "REWARDS", "KINGSHOT", "GIFTCODE"}
+    codes = []
+    for c in raw_matches:
+        if c not in ignore and c not in codes:
+            codes.append(c)
+    return codes
 
 
 # --- Kingshot API Helper ---
@@ -56,7 +106,7 @@ def sign_payload(cdk: str, fid: str, kid: str, timestamp: int) -> str:
 
 
 async def redeem_for_player(session: aiohttp.ClientSession, fid: str, kid: str, code: str) -> tuple[str, str]:
-    timestamp = int(time.time())  # Unix seconds
+    timestamp = int(time.time())
     cdk = code.strip()
     payload = {
         "fid": str(fid),
@@ -73,88 +123,61 @@ async def redeem_for_player(session: aiohttp.ClientSession, fid: str, kid: str, 
 
     try:
         async with session.post(API_URL, json=payload, headers=headers, timeout=15) as resp:
-            result = await resp.json()
-            msg = result.get("msg", "UNKNOWN")
-            err_code = result.get("err_code")
+            data = await resp.json()
+            msg = data.get("msg", "UNKNOWN RESPONSE")
+            err_code = data.get("err_code")
 
             if err_code == 20000 or msg == "SUCCESS":
                 return "success", "Redeemed"
-            if msg == "RECEIVED":
+            elif msg == "RECEIVED":
                 return "already", "Already claimed"
-            if msg in ("CDK NOT FOUND", "TIME ERROR", "USED"):
-                return "fatal", msg
-            if err_code == 40020 or msg == "USER INFO ERROR":
-                return "error", f"Wrong Kingdom ID ({kid})"
-            if err_code == 40019 or msg == "TOO FREQUENT":
+            elif msg == "CDK NOT FOUND":
+                return "fatal", "Invalid code (CDK NOT FOUND)"
+            elif msg == "TIME ERROR":
+                return "fatal", "Code expired (TIME ERROR)"
+            elif msg == "USED":
+                return "fatal", "Code limit reached (USED)"
+            elif err_code == 40020 or msg == "USER INFO ERROR":
+                return "error", "Wrong Kingdom ID for this Player ID"
+            elif err_code == 40019 or msg == "TOO FREQUENT":
                 return "retry", "Rate limited"
-            return "error", f"{msg} ({err_code})"
+            else:
+                return "error", f"{msg} (code {err_code})"
     except Exception as e:
-        return "error", f"Network error: {e}"
+        return "error", f"Request failed: {e}"
 
 
-# --- Auto-Search Helper ---
-async def fetch_potential_codes(session: aiohttp.ClientSession) -> set[str]:
-    found = set()
-    headers = {"User-Agent": "KingshotAutoBot/1.0"}
+async def process_code_for_all(session: aiohttp.ClientSession, code: str) -> tuple[discord.Embed | None, str | None]:
+    players = load_json(PLAYERS_FILE, {})
+    if not players:
+        return None, "No players registered."
 
-    # 1. Check Reddit r/KingShot recent posts for gift code patterns
-    try:
-        async with session.get(CODE_SOURCES[0], headers=headers, timeout=15) as resp:
-            if resp.status == 200:
-                posts = (await resp.json()).get("data", {}).get("children", [])
-                for post in posts:
-                    pdata = post.get("data", {})
-                    text = f"{pdata.get('title', '')} {pdata.get('selftext', '')}"
-                    if any(k in text.lower() for k in ("gift code", "giftcode", "redeem", "new code")):
-                        for match in re.findall(r"\b[A-Z0-9]{6,16}\b", text):
-                            if not match.isdigit() and match not in {"KINGSHOT", "GIFTCODE", "REDEEM"}:
-                                found.add(match)
-    except Exception:
-        pass
-
-    # 2. Check Kingshot community JSON endpoint if reachable
-    try:
-        async with session.get(CODE_SOURCES[1], headers=headers, timeout=15) as resp:
-            if resp.status == 200:
-                body = await resp.json()
-                items = body if isinstance(body, list) else body.get("codes", [])
-                for item in items:
-                    code_val = item if isinstance(item, str) else item.get("code", "")
-                    if code_val and isinstance(code_val, str):
-                        found.add(code_val.strip().upper())
-    except Exception:
-        pass
-
-    return found
-
-
-async def run_redemption_for_all(code: str) -> tuple[dict, str | None]:
-    data = load_data()
-    players = data.get("players", {})
     results = {"success": [], "already": [], "error": []}
     fatal_reason = None
 
-    async with aiohttp.ClientSession() as session:
-        for p in players.values():
-            status, detail = await redeem_for_player(session, p["fid"], p["kid"], code)
-            label = f"{p['name']} (`{p['fid']}`)"
-            if status == "fatal":
-                fatal_reason = detail
-                break
-            elif status == "success":
-                results["success"].append(label)
-            elif status == "already":
-                results["already"].append(label)
-            else:
-                results["error"].append(f"{label} ({detail})")
-            await asyncio.sleep(2.0)
+    for p in players.values():
+        status, detail = await redeem_for_player(session, p["fid"], p["kid"], code)
+        if status == "fatal":
+            fatal_reason = detail
+            remove_from_active_codes(code)
+            break
+        elif status == "success":
+            results["success"].append(p["name"])
+        elif status == "already":
+            results["already"].append(p["name"])
+        else:
+            results["error"].append(f"{p['name']} ({detail})")
 
-    return results, fatal_reason
+        await asyncio.sleep(1.5)
 
+    if fatal_reason:
+        return None, fatal_reason
 
-def build_summary_embed(code: str, results: dict) -> discord.Embed:
+    # Valid code: keep it in active_codes.json for future new players
+    add_to_active_codes(code)
+
     embed = discord.Embed(
-        title=f"Redemption Summary: `{code}`",
+        title=f"Auto-Redeem Summary: `{code}`",
         color=discord.Color.green() if not results["error"] else discord.Color.orange(),
     )
     embed.add_field(
@@ -173,14 +196,40 @@ def build_summary_embed(code: str, results: dict) -> discord.Embed:
             value="\n".join(results["error"])[:1024],
             inline=False,
         )
-    return embed
+    return embed, None
 
 
-# --- Discord Bot ---
+async def redeem_active_codes_for_new_player(fid: str, kid: str) -> dict:
+    """Redeems all codes in active_codes.json for a single newly registered player."""
+    active_codes: list[str] = load_json(ACTIVE_CODES_FILE, [])
+    summary = {"success": [], "already": [], "pruned": [], "error": []}
+
+    if not active_codes:
+        return summary
+
+    async with aiohttp.ClientSession() as session:
+        for code in list(active_codes):
+            status, detail = await redeem_for_player(session, fid, kid, code)
+            if status == "success":
+                summary["success"].append(code)
+            elif status == "already":
+                summary["already"].append(code)
+            elif status == "fatal":
+                # Auto-remove expired/invalid codes from registry
+                remove_from_active_codes(code)
+                summary["pruned"].append(f"{code} ({detail})")
+            else:
+                summary["error"].append(f"{code} ({detail})")
+
+            await asyncio.sleep(1.5)
+
+    return summary
+
+
+# --- Discord Bot Setup ---
 class KingshotBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
-        intents.message_content = True  # Required to read posted IDs in chat
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
 
@@ -194,211 +243,246 @@ bot = KingshotBot()
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} — Auto-redeem & Chat ID listener active (Default Kingdom: {DEFAULT_KINGDOM_ID})")
+    print(f"Logged in as {bot.user} — Checking for new codes every {CHECK_INTERVAL_MINUTES} min.")
 
 
-@bot.event
-async def on_message(message: discord.Message):
-    # Ignore bot messages (including our own)
-    if message.author.bot:
-        return
-
-    data = load_data()
-    reg_channel_id = data.get("register_channel_id")
-
-    # Only auto-register in the designated registration channel
-    if not reg_channel_id or message.channel.id != reg_channel_id:
-        return
-
-    content = message.content.strip()
-    if not content:
-        return
-
-    # Split by comma and ignore empty trailing segments
-    raw_items = [item.strip() for item in content.split(",") if item.strip()]
-    if not raw_items:
-        return
-
-    reply_lines = []
-    updated = False
-
-    for raw_id in raw_items:
-        if not raw_id.isdigit():
-            reply_lines.append(f"❌ `{raw_id}` — must be numbers only")
-            continue
-
-        if raw_id in data["players"]:
-            reply_lines.append(f"✅ `{raw_id}` — already registered (Kingdom {data['players'][raw_id]['kid']})")
-            continue
-
-        # Save player keyed by FID so one user can register multiple IDs
-        data["players"][raw_id] = {
-            "name": message.author.display_name,
-            "fid": raw_id,
-            "kid": DEFAULT_KINGDOM_ID,
-            "discord_id": str(message.author.id),
-        }
-        updated = True
-        reply_lines.append(f"✅ `{raw_id}` — registered (Kingdom {DEFAULT_KINGDOM_ID})")
-
-    if updated:
-        save_data(data)
-
-    if reply_lines:
-        await message.reply("\n".join(reply_lines), mention_author=False)
-
-
-@tasks.loop(hours=6)
+# --- Scheduled Background Task ---
+@tasks.loop(minutes=CHECK_INTERVAL_MINUTES)
 async def auto_check_codes():
     await bot.wait_until_ready()
-    data = load_data()
-    if not data.get("players"):
-        return
+    channel = bot.get_channel(ANNOUNCE_CHANNEL_ID) if ANNOUNCE_CHANNEL_ID else None
 
+    seen_codes: list[str] = load_json(SEEN_CODES_FILE, [])
     async with aiohttp.ClientSession() as session:
-        candidates = await fetch_potential_codes(session)
+        active_codes = await fetch_active_codes(session)
+        new_codes = [c for c in active_codes if c not in seen_codes]
 
-    already_seen = set(data.get("redeemed_codes", []))
-    new_codes = [c for c in candidates if c not in already_seen]
+        if not new_codes:
+            print("[Scheduler] No new gift codes found.")
+            return
 
-    channel_id = data.get("report_channel_id")
-    channel = bot.get_channel(channel_id) if channel_id else None
+        print(f"[Scheduler] Found new code(s): {new_codes}")
+        for code in new_codes:
+            embed, fatal_reason = await process_code_for_all(session, code)
+            seen_codes.append(code)
+            save_json(SEEN_CODES_FILE, seen_codes)
 
-    for code in new_codes:
-        results, fatal = await run_redemption_for_all(code)
-        data["redeemed_codes"].append(code)
-        save_data(data)
-
-        if fatal is None and (results["success"] or results["already"]):
             if channel:
-                await channel.send(
-                    content=f"Found and auto-redeemed a new code: `{code}`",
-                    embed=build_summary_embed(code, results),
-                )
+                if fatal_reason:
+                    await channel.send(f"Checked new code `{code}` — skipped: **{fatal_reason}**")
+                elif embed:
+                    await channel.send(content=f"New Kingshot gift code detected: `{code}`!", embed=embed)
 
 
-# --- Slash Commands ---
-@bot.tree.command(name="setregchannel", description="Set this channel for automatic Player ID registration from chat")
-@app_commands.checks.has_permissions(manage_channels=True)
-async def set_reg_channel(interaction: discord.Interaction):
-    data = load_data()
-    data["register_channel_id"] = interaction.channel_id
-    save_data(data)
-    await interaction.response.send_message(
-        f"Players can now post their ID (or comma-separated IDs) in {interaction.channel.mention} to auto-register for Kingdom `{DEFAULT_KINGDOM_ID}`!"
-    )
-
-
-@bot.tree.command(name="setchannel", description="Set this channel to receive auto-redeem reports")
-@app_commands.checks.has_permissions(manage_channels=True)
-async def set_channel(interaction: discord.Interaction):
-    data = load_data()
-    data["report_channel_id"] = interaction.channel_id
-    save_data(data)
-    await interaction.response.send_message(f"Auto-redeem reports will now be posted in {interaction.channel.mention}.")
-
-
-@bot.tree.command(name="register", description=f"Register one or more comma-separated Kingshot IDs (Kingdom {DEFAULT_KINGDOM_ID})")
+# --- Player Registration Commands ---
+@bot.tree.command(name="register", description="Register your Kingshot Player ID and auto-claim active gift codes")
 @app_commands.describe(
-    player_ids="One or more numeric Player IDs separated by commas",
+    player_id="Your numeric Kingshot Player ID (FID)",
     kingdom_id=f"Your Kingdom number (defaults to {DEFAULT_KINGDOM_ID})",
 )
-async def register(
-    interaction: discord.Interaction,
-    player_ids: str,
-    kingdom_id: str = DEFAULT_KINGDOM_ID,
-):
-    kid = kingdom_id.strip()
-    if not kid.isdigit():
-        await interaction.response.send_message("❌ Kingdom ID must be numbers only.", ephemeral=True)
-        return
-
-    raw_items = [item.strip() for item in player_ids.split(",") if item.strip()]
-    if not raw_items:
-        await interaction.response.send_message("❌ Please provide at least one Player ID.", ephemeral=True)
-        return
-
-    data = load_data()
-    reply_lines = []
-    updated = False
-
-    for fid in raw_items:
-        if not fid.isdigit():
-            reply_lines.append(f"❌ `{fid}` — must be numbers only")
-            continue
-
-        if fid in data["players"]:
-            reply_lines.append(f"✅ `{fid}` — already registered (Kingdom {data['players'][fid]['kid']})")
-            continue
-
-        data["players"][fid] = {
-            "name": interaction.user.display_name,
-            "fid": fid,
-            "kid": kid,
-            "discord_id": str(interaction.user.id),
-        }
-        updated = True
-        reply_lines.append(f"✅ `{fid}` — registered (Kingdom {kid})")
-
-    if updated:
-        save_data(data)
-
-    await interaction.response.send_message("\n".join(reply_lines), ephemeral=True)
-
-
-@bot.tree.command(name="unregister", description="Remove a Kingshot Player ID from auto-redeem")
-@app_commands.describe(player_id="The Player ID (FID) to remove")
-async def unregister(interaction: discord.Interaction, player_id: str):
+async def register(interaction: discord.Interaction, player_id: str, kingdom_id: str | None = None):
     fid = player_id.strip()
-    data = load_data()
-    if fid not in data["players"]:
-        await interaction.response.send_message(f"❌ `{fid}` is not registered.", ephemeral=True)
+    kid = (kingdom_id or DEFAULT_KINGDOM_ID).strip()
+
+    if not fid.isdigit() or not kid.isdigit():
+        await interaction.response.send_message(
+            "Both Player ID and Kingdom ID must be numbers only.", ephemeral=True
+        )
         return
 
-    del data["players"][fid]
-    save_data(data)
-    await interaction.response.send_message(f"✅ Removed `{fid}` from auto-redeem.", ephemeral=True)
+    players = load_json(PLAYERS_FILE, {})
+    is_new_or_changed = (
+        str(interaction.user.id) not in players
+        or players[str(interaction.user.id)].get("fid") != fid
+        or players[str(interaction.user.id)].get("kid") != kid
+    )
+
+    players[str(interaction.user.id)] = {
+        "name": interaction.user.display_name,
+        "fid": fid,
+        "kid": kid,
+    }
+    save_json(PLAYERS_FILE, players)
+
+    # Defer because redeeming multiple codes takes a few seconds
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    active_codes = load_json(ACTIVE_CODES_FILE, [])
+    if not is_new_or_changed or not active_codes:
+        await interaction.followup.send(
+            f"Registered **{interaction.user.display_name}** (ID: `{fid}`, Kingdom: `{kid}`).",
+            ephemeral=True,
+        )
+        return
+
+    summary = await redeem_active_codes_for_new_player(fid, kid)
+    embed = discord.Embed(
+        title=f"Registered {interaction.user.display_name}!",
+        description=f"ID: `{fid}` | Kingdom: `{kid}`\nAuto-redeemed existing active codes:",
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name=f"Redeemed ({len(summary['success'])})",
+        value=", ".join(summary["success"]) if summary["success"] else "None",
+        inline=False,
+    )
+    if summary["already"]:
+        embed.add_field(
+            name=f"Already Claimed ({len(summary['already'])})",
+            value=", ".join(summary["already"]),
+            inline=False,
+        )
+    if summary["pruned"]:
+        embed.add_field(
+            name=f"Expired/Removed ({len(summary['pruned'])})",
+            value="\n".join(summary["pruned"])[:1024],
+            inline=False,
+        )
+    if summary["error"]:
+        embed.add_field(
+            name=f"Issues ({len(summary['error'])})",
+            value="\n".join(summary["error"])[:1024],
+            inline=False,
+        )
+
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="players", description="List all registered Kingshot players")
+@bot.tree.command(name="unregister", description="Remove your Kingshot account from auto-redeem")
+async def unregister(interaction: discord.Interaction):
+    players = load_json(PLAYERS_FILE, {})
+    user_id = str(interaction.user.id)
+    if user_id not in players:
+        await interaction.response.send_message("You aren't currently registered.", ephemeral=True)
+        return
+
+    del players[user_id]
+    save_json(PLAYERS_FILE, players)
+    await interaction.response.send_message("Your account has been removed.", ephemeral=True)
+
+
+@bot.tree.command(name="players", description="Show registered players")
 async def list_players(interaction: discord.Interaction):
-    players = load_data().get("players", {})
+    players = load_json(PLAYERS_FILE, {})
     if not players:
-        await interaction.response.send_message("No players registered yet. Post your ID in the registration channel or use `/register`!")
+        await interaction.response.send_message("No players registered yet. Use `/register` to add your ID!")
         return
+
     lines = [f"• **{p['name']}** — ID: `{p['fid']}` | K: `{p['kid']}`" for p in players.values()]
     embed = discord.Embed(
-        title=f"Registered Players ({len(players)})",
+        title=f"Registered Kingshot Players ({len(players)})",
         description="\n".join(lines[:40]),
         color=discord.Color.blue(),
     )
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="redeem", description="Manually redeem a Kingshot gift code for everyone")
-@app_commands.describe(code="The gift code to redeem")
-async def redeem(interaction: discord.Interaction, code: str):
-    data = load_data()
-    if not data.get("players"):
-        await interaction.response.send_message("No players registered yet!", ephemeral=True)
+# --- Manual Active Code Registry Commands ---
+@bot.tree.command(name="addcode", description="Manually add a gift code to the active code registry")
+@app_commands.describe(
+    code="The active gift code to store (case-sensitive, e.g. SANTAHEARD)",
+    redeem_now="Also redeem it immediately for all currently registered players? (default: True)",
+)
+async def addcode(interaction: discord.Interaction, code: str, redeem_now: bool = True):
+    clean_code = code.strip()
+    added = add_to_active_codes(clean_code)
+
+    if not redeem_now:
+        status = "Added to" if added else "Already in"
+        await interaction.response.send_message(
+            f"`{clean_code}` — **{status} the active code registry**. New registrants will auto-redeem it."
+        )
         return
 
     await interaction.response.defer(thinking=True)
-    clean_code = code.strip().upper()
-    results, fatal = await run_redemption_for_all(clean_code)
+    async with aiohttp.ClientSession() as session:
+        embed, fatal_reason = await process_code_for_all(session, clean_code)
 
-    if fatal:
-        await interaction.followup.send(f"Stopped redeeming `{clean_code}`: **{fatal}**")
+    if fatal_reason:
+        remove_from_active_codes(clean_code)
+        await interaction.followup.send(
+            f"`{clean_code}` failed validation (**{fatal_reason}**) and was not kept in the active registry."
+        )
+    elif embed:
+        msg = (
+            f"Added `{clean_code}` to the active registry and redeemed for registered players:"
+            if added
+            else f"`{clean_code}` was already in the registry — re-ran redemption:"
+        )
+        await interaction.followup.send(content=msg, embed=embed)
+
+
+@bot.tree.command(name="removecode", description="Remove an expired or unwanted code from the active registry")
+@app_commands.describe(code="The gift code to remove")
+async def removecode(interaction: discord.Interaction, code: str):
+    clean_code = code.strip()
+    if remove_from_active_codes(clean_code):
+        await interaction.response.send_message(f"Removed `{clean_code}` from the active code registry.")
+    else:
+        await interaction.response.send_message(f"`{clean_code}` was not found in the active registry.", ephemeral=True)
+
+
+@bot.tree.command(name="codes", description="View all codes currently in the active registry")
+async def list_codes(interaction: discord.Interaction):
+    active_codes: list[str] = load_json(ACTIVE_CODES_FILE, [])
+    if not active_codes:
+        await interaction.response.send_message("The active code registry is currently empty. Use `/addcode` to add one.")
         return
 
-    if clean_code not in data["redeemed_codes"]:
-        data["redeemed_codes"].append(clean_code)
-        save_data(data)
+    embed = discord.Embed(
+        title=f"Active Gift Code Registry ({len(active_codes)})",
+        description="\n".join(f"• `{c}`" for c in active_codes),
+        color=discord.Color.gold(),
+    )
+    embed.set_footer(text="Newly registered players automatically redeem all codes listed here.")
+    await interaction.response.send_message(embed=embed)
 
-    await interaction.followup.send(embed=build_summary_embed(clean_code, results))
+
+# --- Redemption & Sync Commands ---
+@bot.tree.command(name="redeem", description="Manually redeem a Kingshot gift code for all registered players")
+@app_commands.describe(code="The gift code to redeem (e.g. KS27TGS)")
+async def redeem(interaction: discord.Interaction, code: str):
+    await interaction.response.defer(thinking=True)
+    async with aiohttp.ClientSession() as session:
+        embed, fatal_reason = await process_code_for_all(session, code.strip())
+
+    if fatal_reason:
+        await interaction.followup.send(f"Stopped redeeming `{code}`: **{fatal_reason}**")
+    else:
+        await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="checkcodes", description="Force an immediate check for new gift codes")
+async def checkcodes(interaction: discord.Interaction):
+    await interaction.response.defer(thinking=True)
+    seen_codes: list[str] = load_json(SEEN_CODES_FILE, [])
+
+    async with aiohttp.ClientSession() as session:
+        active_codes = await fetch_active_codes(session)
+        new_codes = [c for c in active_codes if c not in seen_codes]
+
+        if not new_codes:
+            await interaction.followup.send(
+                f"No new codes found. Currently tracked: {', '.join(active_codes) or 'None'}"
+            )
+            return
+
+        sent_any = False
+        for code in new_codes:
+            embed, fatal_reason = await process_code_for_all(session, code)
+            seen_codes.append(code)
+            save_json(SEEN_CODES_FILE, seen_codes)
+            if fatal_reason:
+                await interaction.followup.send(f"Skipped `{code}`: **{fatal_reason}**")
+            elif embed:
+                await interaction.followup.send(content=f"New code redeemed: `{code}`", embed=embed)
+            sent_any = True
+
+        if not sent_any:
+            await interaction.followup.send("Done checking.")
 
 
 if __name__ == "__main__":
     if not TOKEN:
-        raise ValueError("Missing DISCORD_TOKEN environment variable!")
+        raise ValueError("Missing DISCORD_TOKEN in .env file!")
     bot.run(TOKEN)

@@ -162,4 +162,5 @@ async def redeem_for_player(session: aiohttp.ClientSession, fid: str, kid: str, 
             elif msg == "CDK NOT FOUND":
                 return "fatal", "Invalid code (CDK NOT FOUND)"
             elif msg == "TIME ERROR":
-                return "fatal", "Code expired (TIME ERROR
+                return "fatal", "Code expired (TIME ERROR)"
+

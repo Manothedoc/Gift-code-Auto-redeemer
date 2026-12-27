@@ -22,7 +22,7 @@ DEFAULT_KINGDOM_ID = os.getenv("DEFAULT_KINGDOM_ID", "2657")
 API_URL = "https://kingshot-giftcode.centurygame.com/api/gift_code"
 CODE_SOURCE_URL = "https://kingshotwiki.com/giftcodes-2/"
 
-PLAYERS_FILE = "data.json"
+PLAYERS_FILE = "players.json"
 SEEN_CODES_FILE = "seen_codes.json"
 ACTIVE_CODES_FILE = "active_codes.json"
 
@@ -38,6 +38,18 @@ def load_json(path: str, default):
 def save_json(path: str, data) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+
+
+def normalize_player(key: str, entry) -> tuple[str, str, str]:
+    """Reads a player entry regardless of old vs new JSON structure."""
+    if isinstance(entry, dict):
+        fid = str(entry.get("fid") or entry.get("player_id") or entry.get("id") or "").strip()
+        kid = str(entry.get("kid") or entry.get("kingdom_id") or DEFAULT_KINGDOM_ID).strip()
+        name = entry.get("name") or entry.get("nickname") or entry.get("display_name") or f"Player {fid or key}"
+        return name, fid, kid
+    # If the JSON value is just a plain string/number (e.g. "123456789": "987654321")
+    fid = str(entry).strip()
+    return f"Player {fid}", fid, DEFAULT_KINGDOM_ID
 
 
 def add_to_active_codes(code: str) -> bool:
@@ -155,18 +167,23 @@ async def process_code_for_all(session: aiohttp.ClientSession, code: str) -> tup
     results = {"success": [], "already": [], "error": []}
     fatal_reason = None
 
-    for p in players.values():
-        status, detail = await redeem_for_player(session, p["fid"], p["kid"], code)
+    for key, raw in players.items():
+        name, fid, kid = normalize_player(key, raw)
+        if not fid.isdigit():
+            results["error"].append(f"{name} (Missing Player ID)")
+            continue
+
+        status, detail = await redeem_for_player(session, fid, kid, code)
         if status == "fatal":
             fatal_reason = detail
             remove_from_active_codes(code)
             break
         elif status == "success":
-            results["success"].append(p["name"])
+            results["success"].append(name)
         elif status == "already":
-            results["already"].append(p["name"])
+            results["already"].append(name)
         else:
-            results["error"].append(f"{p['name']} ({detail})")
+            results["error"].append(f"{name} ({detail})")
 
         await asyncio.sleep(1.5)
 
@@ -291,13 +308,14 @@ async def register(interaction: discord.Interaction, player_id: str, kingdom_id:
         return
 
     players = load_json(PLAYERS_FILE, {})
-    is_new_or_changed = (
-        str(interaction.user.id) not in players
-        or players[str(interaction.user.id)].get("fid") != fid
-        or players[str(interaction.user.id)].get("kid") != kid
-    )
+    user_id = str(interaction.user.id)
 
-    players[str(interaction.user.id)] = {
+    is_new_or_changed = True
+    if user_id in players:
+        _, existing_fid, existing_kid = normalize_player(user_id, players[user_id])
+        is_new_or_changed = (existing_fid != fid or existing_kid != kid)
+
+    players[user_id] = {
         "name": interaction.user.display_name,
         "fid": fid,
         "kid": kid,
@@ -368,7 +386,11 @@ async def list_players(interaction: discord.Interaction):
         await interaction.response.send_message("No players registered yet. Use `/register` to add your ID!")
         return
 
-    lines = [f"• **{p['name']}** — ID: `{p['fid']}` | K: `{p['kid']}`" for p in players.values()]
+    lines = []
+    for key, raw in players.items():
+        name, fid, kid = normalize_player(key, raw)
+        lines.append(f"• **{name}** — ID: `{fid}` | K: `{kid}`")
+
     embed = discord.Embed(
         title=f"Registered Kingshot Players ({len(players)})",
         description="\n".join(lines[:40]),

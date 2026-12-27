@@ -22,7 +22,7 @@ DEFAULT_KINGDOM_ID = os.getenv("DEFAULT_KINGDOM_ID", "2657")
 API_URL = "https://kingshot-giftcode.centurygame.com/api/gift_code"
 CODE_SOURCE_URL = "https://kingshotwiki.com/giftcodes-2/"
 
-PLAYERS_FILE = "players.json"
+PLAYERS_FILE = "data.json"
 SEEN_CODES_FILE = "seen_codes.json"
 ACTIVE_CODES_FILE = "active_codes.json"
 

@@ -29,8 +29,19 @@ CODE_SOURCES = [
 def load_data() -> dict:
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"players": {}, "redeemed_codes": [], "report_channel_id": None}
+            data = json.load(f)
+            # Ensure new keys exist if upgrading from an older data.json
+            data.setdefault("players", {})
+            data.setdefault("redeemed_codes", [])
+            data.setdefault("report_channel_id", None)
+            data.setdefault("register_channel_id", None)
+            return data
+    return {
+        "players": {},
+        "redeemed_codes": [],
+        "report_channel_id": None,
+        "register_channel_id": None,
+    }
 
 
 def save_data(data: dict) -> None:
@@ -95,7 +106,6 @@ async def fetch_potential_codes(session: aiohttp.ClientSession) -> set[str]:
                     pdata = post.get("data", {})
                     text = f"{pdata.get('title', '')} {pdata.get('selftext', '')}"
                     if any(k in text.lower() for k in ("gift code", "giftcode", "redeem", "new code")):
-                        # Matches typical 6-16 char uppercase/digit codes
                         for match in re.findall(r"\b[A-Z0-9]{6,16}\b", text):
                             if not match.isdigit() and match not in {"KINGSHOT", "GIFTCODE", "REDEEM"}:
                                 found.add(match)
@@ -127,15 +137,16 @@ async def run_redemption_for_all(code: str) -> tuple[dict, str | None]:
     async with aiohttp.ClientSession() as session:
         for p in players.values():
             status, detail = await redeem_for_player(session, p["fid"], p["kid"], code)
+            label = f"{p['name']} (`{p['fid']}`)"
             if status == "fatal":
                 fatal_reason = detail
                 break
             elif status == "success":
-                results["success"].append(p["name"])
+                results["success"].append(label)
             elif status == "already":
-                results["already"].append(p["name"])
+                results["already"].append(label)
             else:
-                results["error"].append(f"{p['name']} ({detail})")
+                results["error"].append(f"{label} ({detail})")
             await asyncio.sleep(2.0)
 
     return results, fatal_reason
@@ -169,6 +180,7 @@ def build_summary_embed(code: str, results: dict) -> discord.Embed:
 class KingshotBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
+        intents.message_content = True  # Required to read posted IDs in chat
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
 
@@ -182,7 +194,58 @@ bot = KingshotBot()
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} — Auto-redeem loop active (Default Kingdom: {DEFAULT_KINGDOM_ID})")
+    print(f"Logged in as {bot.user} — Auto-redeem & Chat ID listener active (Default Kingdom: {DEFAULT_KINGDOM_ID})")
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    # Ignore bot messages (including our own)
+    if message.author.bot:
+        return
+
+    data = load_data()
+    reg_channel_id = data.get("register_channel_id")
+
+    # Only auto-register in the designated registration channel
+    if not reg_channel_id or message.channel.id != reg_channel_id:
+        return
+
+    content = message.content.strip()
+    if not content:
+        return
+
+    # Split by comma and ignore empty trailing segments
+    raw_items = [item.strip() for item in content.split(",") if item.strip()]
+    if not raw_items:
+        return
+
+    reply_lines = []
+    updated = False
+
+    for raw_id in raw_items:
+        if not raw_id.isdigit():
+            reply_lines.append(f"❌ `{raw_id}` — must be numbers only")
+            continue
+
+        if raw_id in data["players"]:
+            reply_lines.append(f"✅ `{raw_id}` — already registered (Kingdom {data['players'][raw_id]['kid']})")
+            continue
+
+        # Save player keyed by FID so one user can register multiple IDs
+        data["players"][raw_id] = {
+            "name": message.author.display_name,
+            "fid": raw_id,
+            "kid": DEFAULT_KINGDOM_ID,
+            "discord_id": str(message.author.id),
+        }
+        updated = True
+        reply_lines.append(f"✅ `{raw_id}` — registered (Kingdom {DEFAULT_KINGDOM_ID})")
+
+    if updated:
+        save_data(data)
+
+    if reply_lines:
+        await message.reply("\n".join(reply_lines), mention_author=False)
 
 
 @tasks.loop(hours=6)
@@ -203,7 +266,6 @@ async def auto_check_codes():
 
     for code in new_codes:
         results, fatal = await run_redemption_for_all(code)
-        # Mark code as checked so we don't spam invalid/expired words from Reddit
         data["redeemed_codes"].append(code)
         save_data(data)
 
@@ -215,47 +277,16 @@ async def auto_check_codes():
                 )
 
 
-@bot.tree.command(name="register", description=f"Register your Kingshot ID (defaults to Kingdom {DEFAULT_KINGDOM_ID})")
-@app_commands.describe(
-    player_id="Your numeric Kingshot Player ID (FID)",
-    kingdom_id=f"Your Kingdom number (defaults to {DEFAULT_KINGDOM_ID})",
-)
-async def register(
-    interaction: discord.Interaction,
-    player_id: str,
-    kingdom_id: str = DEFAULT_KINGDOM_ID,
-):
-    fid = player_id.strip()
-    kid = kingdom_id.strip()
-
-    if not fid.isdigit() or not kid.isdigit():
-        await interaction.response.send_message("Player ID and Kingdom ID must be numbers only.", ephemeral=True)
-        return
-
+# --- Slash Commands ---
+@bot.tree.command(name="setregchannel", description="Set this channel for automatic Player ID registration from chat")
+@app_commands.checks.has_permissions(manage_channels=True)
+async def set_reg_channel(interaction: discord.Interaction):
     data = load_data()
-    data["players"][str(interaction.user.id)] = {
-        "name": interaction.user.display_name,
-        "fid": fid,
-        "kid": kid,
-    }
+    data["register_channel_id"] = interaction.channel_id
     save_data(data)
-
     await interaction.response.send_message(
-        f"Registered **{interaction.user.display_name}** (ID: `{fid}`, Kingdom: `{kid}`).",
-        ephemeral=True,
+        f"Players can now post their ID (or comma-separated IDs) in {interaction.channel.mention} to auto-register for Kingdom `{DEFAULT_KINGDOM_ID}`!"
     )
-
-
-@bot.tree.command(name="unregister", description="Remove your Kingshot account from auto-redeem")
-async def unregister(interaction: discord.Interaction):
-    data = load_data()
-    user_id = str(interaction.user.id)
-    if user_id not in data["players"]:
-        await interaction.response.send_message("You aren't registered.", ephemeral=True)
-        return
-    del data["players"][user_id]
-    save_data(data)
-    await interaction.response.send_message("Your account has been removed.", ephemeral=True)
 
 
 @bot.tree.command(name="setchannel", description="Set this channel to receive auto-redeem reports")
@@ -267,11 +298,73 @@ async def set_channel(interaction: discord.Interaction):
     await interaction.response.send_message(f"Auto-redeem reports will now be posted in {interaction.channel.mention}.")
 
 
+@bot.tree.command(name="register", description=f"Register one or more comma-separated Kingshot IDs (Kingdom {DEFAULT_KINGDOM_ID})")
+@app_commands.describe(
+    player_ids="One or more numeric Player IDs separated by commas",
+    kingdom_id=f"Your Kingdom number (defaults to {DEFAULT_KINGDOM_ID})",
+)
+async def register(
+    interaction: discord.Interaction,
+    player_ids: str,
+    kingdom_id: str = DEFAULT_KINGDOM_ID,
+):
+    kid = kingdom_id.strip()
+    if not kid.isdigit():
+        await interaction.response.send_message("❌ Kingdom ID must be numbers only.", ephemeral=True)
+        return
+
+    raw_items = [item.strip() for item in player_ids.split(",") if item.strip()]
+    if not raw_items:
+        await interaction.response.send_message("❌ Please provide at least one Player ID.", ephemeral=True)
+        return
+
+    data = load_data()
+    reply_lines = []
+    updated = False
+
+    for fid in raw_items:
+        if not fid.isdigit():
+            reply_lines.append(f"❌ `{fid}` — must be numbers only")
+            continue
+
+        if fid in data["players"]:
+            reply_lines.append(f"✅ `{fid}` — already registered (Kingdom {data['players'][fid]['kid']})")
+            continue
+
+        data["players"][fid] = {
+            "name": interaction.user.display_name,
+            "fid": fid,
+            "kid": kid,
+            "discord_id": str(interaction.user.id),
+        }
+        updated = True
+        reply_lines.append(f"✅ `{fid}` — registered (Kingdom {kid})")
+
+    if updated:
+        save_data(data)
+
+    await interaction.response.send_message("\n".join(reply_lines), ephemeral=True)
+
+
+@bot.tree.command(name="unregister", description="Remove a Kingshot Player ID from auto-redeem")
+@app_commands.describe(player_id="The Player ID (FID) to remove")
+async def unregister(interaction: discord.Interaction, player_id: str):
+    fid = player_id.strip()
+    data = load_data()
+    if fid not in data["players"]:
+        await interaction.response.send_message(f"❌ `{fid}` is not registered.", ephemeral=True)
+        return
+
+    del data["players"][fid]
+    save_data(data)
+    await interaction.response.send_message(f"✅ Removed `{fid}` from auto-redeem.", ephemeral=True)
+
+
 @bot.tree.command(name="players", description="List all registered Kingshot players")
 async def list_players(interaction: discord.Interaction):
     players = load_data().get("players", {})
     if not players:
-        await interaction.response.send_message("No players registered yet. Use `/register`!")
+        await interaction.response.send_message("No players registered yet. Post your ID in the registration channel or use `/register`!")
         return
     lines = [f"• **{p['name']}** — ID: `{p['fid']}` | K: `{p['kid']}`" for p in players.values()]
     embed = discord.Embed(
